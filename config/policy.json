@@ -79,6 +79,16 @@
     "max_summary_chars": 240,
     "include_synthetic_termination": true
   },
+  "hierarchical_credit": {
+    "enabled": true,
+    "train_scheduler": false,
+    "progress_bonus": 0.05,
+    "stagnation_penalty": 0.05,
+    "cost_scale": 1.0,
+    "export_transition_log": true,
+    "filename_prefix": "hierarchical_credit_path",
+    "max_summary_chars": 240
+  },
   "cost": {
     "scale": 0.1,
     "growth_rate": 1.0,

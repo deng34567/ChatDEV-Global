@@ -163,8 +163,10 @@ class WorkflowDatasetRecorder:
                 "task": dict(getattr(global_info, "task", {})),
                 "graph": pre_graph,
                 "state": state_snapshot.get("state", {}),
+                "scheduler_state": trajectory_step.get("scheduler_state", state_snapshot),
                 "next_graph": post_graph,
                 "next_state": next_state.get("state", {}),
+                "next_scheduler_state": trajectory_step.get("next_scheduler_state", next_state),
                 "action": {
                     "kind": "primitive",
                     "name": str(trajectory_step.get("action", action.agent_role)),
@@ -173,6 +175,7 @@ class WorkflowDatasetRecorder:
                     ),
                     "estimated_cost": self._to_float(action.cost),
                     "candidate_agents": list(trajectory_step.get("candidate_agents", [])),
+                    "selected_agent": str(trajectory_step.get("selected_agent", trajectory_step.get("action", action.agent_role))),
                 },
                 "next_state_targets": self._build_next_state_targets(
                     prefix_actions,
@@ -192,6 +195,7 @@ class WorkflowDatasetRecorder:
                 "credit_targets": {
                     "leave_one_out_gap": returns[step_index],
                     "step_credit": self._to_float(trajectory_step.get("reward", 0.0)),
+                    "hierarchical_credit": trajectory_step.get("hierarchical_credit"),
                 },
                 "metadata": {
                     "agent_role": action.agent_role,
@@ -199,6 +203,7 @@ class WorkflowDatasetRecorder:
                     "action_parameter": self._summarize_text(action.action.get("parameter"), limit=120),
                     "result_summary": self._summarize_text(action.result.get("step_data"), limit=240),
                     "answer_summary": self._summarize_text(action.result.get("answer"), limit=160),
+                    "execution_outcome": trajectory_step.get("execution_outcome"),
                     "metrics": metrics,
                 },
             }
@@ -227,8 +232,10 @@ class WorkflowDatasetRecorder:
                     "task": dict(getattr(global_info, "task", {})),
                     "graph": final_graph,
                     "state": final_state.get("state", {}),
+                    "scheduler_state": terminal_step.get("scheduler_state", final_state),
                     "next_graph": final_graph,
                     "next_state": final_state.get("state", {}),
+                    "next_scheduler_state": terminal_step.get("next_scheduler_state", final_state),
                     "action": {
                         "kind": "primitive",
                         "name": "TerminatorAgent",
@@ -237,6 +244,7 @@ class WorkflowDatasetRecorder:
                         ),
                         "estimated_cost": 0.0,
                         "candidate_agents": ["TerminatorAgent"],
+                        "selected_agent": "TerminatorAgent",
                     },
                     "next_state_targets": self._build_next_state_targets(workflow_actions, done=True),
                     "outcome": {
@@ -253,8 +261,13 @@ class WorkflowDatasetRecorder:
                     "credit_targets": {
                         "leave_one_out_gap": returns[-1] if returns else self._to_float(terminal_step.get("reward", 0.0)),
                         "step_credit": self._to_float(terminal_step.get("reward", 0.0)),
+                        "hierarchical_credit": terminal_step.get("hierarchical_credit"),
                     },
-                    "metadata": {"agent_role": "TerminatorAgent", "metrics": metrics},
+                    "metadata": {
+                        "agent_role": "TerminatorAgent",
+                        "execution_outcome": terminal_step.get("execution_outcome"),
+                        "metrics": metrics,
+                    },
                 }
             )
 

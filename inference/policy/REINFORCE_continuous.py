@@ -10,6 +10,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from inference.policy.base_policy import LearningPolicy
+from inference.policy.hierarchical_credit import SchedulerHierarchicalCredit
 from inference.policy.workflow_dataset_recorder import WorkflowDatasetRecorder
 from tenacity import RetryError
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -1070,6 +1071,13 @@ class ContinuousREINFORCE(LearningPolicy):
             scheduler=self.llm_scheduler,
             max_step_num=self.max_step_num,
         )
+        self.hierarchical_credit_config = dict(self.config.get("hierarchical_credit", {}))
+        self.hierarchical_credit = SchedulerHierarchicalCredit(
+            self.hierarchical_credit_config,
+            gamma=self.gamma,
+        )
+        self.hierarchical_credit_enabled = self.hierarchical_credit.enabled
+        self.hierarchical_train_scheduler = self.hierarchical_credit.train_scheduler
 
     def logarithmic_cost(self, step):
         scale = self.config["cost"]["scale"]
@@ -1493,16 +1501,40 @@ class ContinuousREINFORCE(LearningPolicy):
                 "log_prob": log_prob_val,
                 "state_identifier": global_info.workflow.state,
                 "action": self.agent_role_list[agent_idx.item()],
+                "selected_agent": self.agent_role_list[agent_idx.item()],
                 "reward": cost,
                 "reward_model": rew,
                 "prior_prob": None,
                 "state_snapshot": copy.deepcopy(state_snapshot) if state_snapshot is not None else None,
+                "scheduler_state": copy.deepcopy(state_snapshot) if state_snapshot is not None else None,
                 "candidate_agents": candidate_agents,
                 "selected_confidence": float(prob_value.item() if hasattr(prob_value, "item") else prob_value),
+                "execution_outcome": None,
+                "next_scheduler_state": None,
                 "path_id": trajectory_idx,
             }
         )
         logger.info(f"trajectory[{trajectory_idx}]: {self.current_trajectories[trajectory_idx]}")
+
+    def record_execution_outcome(self, trajectory_idx, global_info, current_action):
+        if trajectory_idx is None or trajectory_idx < 0:
+            return
+        if trajectory_idx >= len(self.current_trajectories):
+            logger.warning(
+                "record_execution_outcome skipped because trajectory_idx=%s is out of range (len=%s)",
+                trajectory_idx,
+                len(self.current_trajectories),
+            )
+            return
+        trajectory = self.current_trajectories[trajectory_idx]
+        if not trajectory:
+            logger.warning("record_execution_outcome skipped because trajectory[%s] is empty", trajectory_idx)
+            return
+
+        latest_step = trajectory[-1]
+        latest_step["execution_outcome"] = self.hierarchical_credit.build_execution_outcome(current_action)
+        latest_step["next_scheduler_state"] = self.world_model_recorder.capture_decision_state(global_info)
+        logger.info("Recorded execution outcome for trajectory[%s]: %s", trajectory_idx, latest_step["execution_outcome"])
 
     def clone_trajectory(self, source_idx):
         # 分叉 path 时直接深拷贝前缀轨迹。
@@ -1517,12 +1549,121 @@ class ContinuousREINFORCE(LearningPolicy):
             returns.insert(0, R)
         return torch.tensor(returns, device=self.device)
 
-    def update(self):
-        logger.info("Inference mode: Skipping Update")
+    def _get_completed_trajectories(self):
+        completed = []
+        for trajectory_group in self.executed_trajectories:
+            for trajectory in trajectory_group:
+                if trajectory and trajectory[-1].get("finalized", False):
+                    completed.append(trajectory)
+        return completed
+
+    def _collect_hierarchical_metrics(self, completed_trajectories):
+        metrics = {
+            "hierarchical/num_completed_trajectories": len(completed_trajectories),
+            "hierarchical/high_level_steps": 0.0,
+            "hierarchical/progress_ratio": 0.0,
+            "hierarchical/stagnation_ratio": 0.0,
+            "hierarchical/avg_high_level_return": 0.0,
+            "hierarchical/failure_type_counts": {},
+        }
+        if not completed_trajectories:
+            return metrics
+
+        total_steps = 0.0
+        total_progress = 0.0
+        total_stagnation = 0.0
+        total_return = 0.0
+        failure_counts = {}
+        for trajectory in completed_trajectories:
+            for step in trajectory:
+                credit = step.get("hierarchical_credit")
+                if not credit:
+                    continue
+                total_steps += 1.0
+                total_progress += 1.0 if credit.get("progress_flag") else 0.0
+                total_stagnation += 1.0 if credit.get("stagnation_flag") else 0.0
+                total_return += float(credit.get("return", 0.0))
+                failure_type = str(credit.get("failure_type", "") or "").strip()
+                if failure_type and failure_type != "none":
+                    failure_counts[failure_type] = failure_counts.get(failure_type, 0) + 1
+
+        metrics["hierarchical/high_level_steps"] = total_steps
+        metrics["hierarchical/progress_ratio"] = total_progress / max(total_steps, 1.0)
+        metrics["hierarchical/stagnation_ratio"] = total_stagnation / max(total_steps, 1.0)
+        metrics["hierarchical/avg_high_level_return"] = total_return / max(total_steps, 1.0)
+        metrics["hierarchical/failure_type_counts"] = failure_counts
+        return metrics
+
+    def _reset_buffers(self):
         self.current_trajectories = []
         self.executed_trajectories = []
         self.execution_count = 0
-        return {}
+        self.current_trajectory_idx = 0
+        self.action_probs_history = []
+        self.llm_action_probs_history = []
+        self.entropy_history = []
+
+    def update(self):
+        completed_trajectories = self._get_completed_trajectories()
+        metrics = self._collect_hierarchical_metrics(completed_trajectories)
+
+        if not self.training:
+            logger.info("Inference mode: Skipping Update")
+            self._reset_buffers()
+            return metrics
+
+        if not self.hierarchical_credit_enabled:
+            logger.info("Training mode without hierarchical credit enabled: skipping scheduler update")
+            self._reset_buffers()
+            return metrics
+
+        if not self.hierarchical_train_scheduler:
+            logger.info("Hierarchical credit enabled in record-only mode: skipping scheduler parameter update")
+            self._reset_buffers()
+            return metrics
+
+        if len(completed_trajectories) < self.sample_size:
+            logger.info(
+                "Waiting for enough completed trajectories for scheduler update: %s/%s",
+                len(completed_trajectories),
+                self.sample_size,
+            )
+            metrics["hierarchical/update_skipped"] = "insufficient_samples"
+            return metrics
+
+        trainable_terms = []
+        for trajectory in completed_trajectories[: self.sample_size]:
+            for step in trajectory:
+                credit = step.get("hierarchical_credit")
+                log_prob = step.get("log_prob")
+                if not credit or log_prob is None:
+                    continue
+                advantage = float(credit.get("advantage", 0.0))
+                trainable_terms.append(-(log_prob * advantage))
+
+        if not trainable_terms:
+            logger.info("No hierarchical policy terms available for scheduler update")
+            metrics["hierarchical/update_skipped"] = "no_policy_terms"
+            self._reset_buffers()
+            return metrics
+
+        policy_loss = torch.stack([term if torch.is_tensor(term) else torch.tensor(term, device=self.device) for term in trainable_terms]).mean()
+        metrics["hierarchical/policy_loss"] = float(policy_loss.detach().cpu().item())
+
+        if self.optimizer is None or not policy_loss.requires_grad:
+            logger.info("Scheduler backend is not trainable; hierarchical policy loss computed for analysis only")
+            metrics["hierarchical/update_skipped"] = "non_trainable_backend"
+            self._reset_buffers()
+            return metrics
+
+        self.optimizer.zero_grad()
+        policy_loss.backward()
+        self.optimizer.step()
+        self.global_step += 1
+        metrics["hierarchical/update_applied"] = True
+        metrics["hierarchical/global_step"] = self.global_step
+        self._reset_buffers()
+        return metrics
 
     def finalize_task(self, transition, global_info):
         logger.info("transition reward: {}".format(transition.get("reward", 0)))
@@ -1568,25 +1709,45 @@ class ContinuousREINFORCE(LearningPolicy):
                     current_trajectory[-1]["metrics"] = metrics
                     logger.info("Last Reward: {}".format(current_trajectory[-1]["reward"]))
                 else:
+                    terminal_state_snapshot = self.world_model_recorder.capture_decision_state(global_info)
                     current_trajectory.append(
                         {
                             "prob": torch.tensor(1.0, device=self.device),
                             "log_prob": torch.tensor(0.0, device=self.device),
                             "state_identifier": transition.get("state", global_info.workflow.state),
                             "action": self.agent_role_list[self.end_action.item()],
+                            "selected_agent": self.agent_role_list[self.end_action.item()],
                             "reward": reward,
                             "reward_model": 0,
                             "finalized": True,
                             "total_tokens": total_tokens,
                             "total_cost": total_cost,
                             "metrics": metrics,
-                            "state_snapshot": self.world_model_recorder.capture_decision_state(global_info),
+                            "state_snapshot": terminal_state_snapshot,
+                            "scheduler_state": copy.deepcopy(terminal_state_snapshot),
                             "candidate_agents": [self.agent_role_list[self.end_action.item()]],
                             "selected_confidence": 1.0,
+                            "execution_outcome": {
+                                "agent_role": self.agent_role_list[self.end_action.item()],
+                                "action_name": "terminate",
+                                "action_parameter": "",
+                                "success": True,
+                                "tokens": 0.0,
+                                "cost": 0.0,
+                                "step_data_summary": "",
+                                "answer_summary": "",
+                            },
+                            "next_scheduler_state": copy.deepcopy(terminal_state_snapshot),
                             "path_id": idx,
                         }
                     )
                     logger.info("Last Reward: {}".format(current_trajectory[-1]["reward"]))
+                hierarchical_result = self.hierarchical_credit.annotate_trajectory(
+                    current_trajectory,
+                    global_info=global_info,
+                    path_id=idx,
+                )
+                logger.info("Hierarchical credit summary: %s", hierarchical_result.get("summary", {}))
                 # 到这里，trajectory 里已经有：
                 # - 每步动作前的 state snapshot
                 # - 真实执行完成后的 reward / token / cost

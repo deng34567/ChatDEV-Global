@@ -66,6 +66,8 @@ class GraphReasoningPath:
         current_action, terminated = self.current_agent.take_action(self.global_info, external_tools_enabled, self.env, self.env_name)
         self.current_agent.deactivate()
         self.update_global_info(current_action)
+        if hasattr(self.policy, "record_execution_outcome"):
+            self.policy.record_execution_outcome(self.global_info.path_id, self.global_info, current_action)
         
         node_id = str(uuid.uuid4())
         self.action_graph.add_action(node_id, current_action.to_dict(), self.current_agent.role) 
